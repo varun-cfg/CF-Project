@@ -12,7 +12,13 @@ param(
     [string]$GeminiApiKey = $env:GEMINI_API_KEY,
 
     [Parameter(Mandatory = $false)]
+    [string]$HuggingFaceApiKey = $env:HF_TOKEN,
+
+    [Parameter(Mandatory = $false)]
     [string]$OpenAiBaseUrl = "",
+
+    [Parameter(Mandatory = $false)]
+    [string]$HuggingFaceBaseUrl = "",
 
     [Parameter(Mandatory = $false)]
     [string]$Phase1DataDir = "ml-100k",
@@ -28,6 +34,9 @@ param(
 
     [Parameter(Mandatory = $false)]
     [string]$Phase4OutputDir = "phase4_outputs",
+
+    [Parameter(Mandatory = $false)]
+    [string]$Phase5OutputDir = "phase5_outputs",
 
     [Parameter(Mandatory = $false)]
     [double]$Temperature = 0.0,
@@ -92,6 +101,7 @@ Set-Location $root
 
 $env:OPENAI_API_KEY = $OpenAiApiKey
 $env:GEMINI_API_KEY = $GeminiApiKey
+$env:HF_TOKEN = $HuggingFaceApiKey
 
 switch ($Provider.ToLowerInvariant()) {
     "openai" {
@@ -136,8 +146,29 @@ switch ($Provider.ToLowerInvariant()) {
             Ensure-ApiKey -KeyName "GEMINI_API_KEY" -KeyValue $env:GEMINI_API_KEY -ProviderName "Gemini"
         }
     }
+    "huggingface" {
+        $phase4Args = @(
+            "phase4.py",
+            "--provider", "huggingface",
+            "--model", $Model,
+            "--phase3-dir", $Phase3OutputDir,
+            "--phase2-dir", $Phase2OutputDir,
+            "--output-dir", $Phase4OutputDir,
+            "--temperature", $Temperature.ToString([System.Globalization.CultureInfo]::InvariantCulture),
+            "--max-output-tokens", $MaxTokens.ToString(),
+            "--limit", $Limit.ToString()
+        )
+        if (-not [string]::IsNullOrWhiteSpace($HuggingFaceBaseUrl)) {
+            $phase4Args += @("--base-url", $HuggingFaceBaseUrl)
+        }
+        if ($DryRun) {
+            $phase4Args += "--dry-run"
+        } else {
+            Ensure-ApiKey -KeyName "HF_TOKEN" -KeyValue $env:HF_TOKEN -ProviderName "Hugging Face"
+        }
+    }
     default {
-        throw "Unsupported provider '$Provider'. Use 'openai' or 'gemini'."
+        throw "Unsupported provider '$Provider'. Use 'openai', 'gemini', or 'huggingface'."
     }
 }
 
@@ -153,9 +184,13 @@ Invoke-Python @("phase3.py", "--phase1-dir", $Phase1OutputDir, "--phase2-dir", $
 Write-Host "Running Phase 4..."
 Invoke-Python $phase4Args
 
+Write-Host "Running Phase 5..."
+Invoke-Python @("phase5.py", "--phase4-dir", $Phase4OutputDir, "--output-dir", $Phase5OutputDir, "--ks", "1,3,5,10")
+
 Write-Host "Pipeline complete"
 Write-Host "Outputs:"
 Write-Host "  Phase 1 -> $Phase1OutputDir"
 Write-Host "  Phase 2 -> $Phase2OutputDir"
 Write-Host "  Phase 3 -> $Phase3OutputDir"
 Write-Host "  Phase 4 -> $Phase4OutputDir"
+Write-Host "  Phase 5 -> $Phase5OutputDir"

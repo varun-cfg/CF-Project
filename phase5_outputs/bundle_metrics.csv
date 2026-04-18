@@ -1,0 +1,2 @@
+bundle_id,user_id,positive_item_id,positive_rank,has_target_positive,prediction_coverage
+1,1,209,34,1,0.000000

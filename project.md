@@ -258,11 +258,13 @@ request_id,provider,model,bundle_id,user_id,positive_item_id,positive_movie_titl
 Phase 4 sends the Phase 3 prompt payloads to an LLM provider and stores the ranked predictions for each bundle. The runner is provider-agnostic at the prompt layer and supports:
 - OpenAI-compatible chat APIs
 - Gemini REST API
+- Hugging Face Inference API models
 
 ### API Keys
 Set one of the following before running inference:
 - `OPENAI_API_KEY` for `--provider openai`
 - `GEMINI_API_KEY` for `--provider gemini`
+- `HF_TOKEN` for `--provider huggingface`
 
 You can also pass a key directly with `--api-key`.
 
@@ -285,11 +287,18 @@ For Gemini:
 python phase4.py --provider gemini --model gemini-1.5-flash --phase3-dir phase3_outputs --phase2-dir phase2_outputs --output-dir phase4_outputs
 ```
 
+For Hugging Face:
+
+```bash
+python phase4.py --provider huggingface --model mistralai/Mistral-7B-Instruct-v0.2 --phase3-dir phase3_outputs --phase2-dir phase2_outputs --output-dir phase4_outputs
+```
+
 Optional arguments:
 - `--phase3-dir phase3_outputs`
 - `--phase2-dir phase2_outputs`
 - `--output-dir phase4_outputs`
 - `--provider openai`
+- `--provider huggingface`
 - `--model gpt-4o-mini`
 - `--api-key <key>`
 - `--api-key-env OPENAI_API_KEY`
@@ -343,14 +352,97 @@ bundle_id,user_id,item_id,movie_title,candidate_type,ground_truth_label,is_targe
 1,1,497,Bringing Up Baby (1938),unrated,0,0,,,,
 ```
 
+## Phase 5 Run Guide
+
+### Purpose
+Phase 5 calculates ranking metrics from Phase 4 predictions:
+- HitRate@K
+- NDCG@K
+
+It evaluates each bundle by finding where the true positive test item appears in the predicted ranking.
+
+### Command
+Run from the project root:
+
+```bash
+python phase5.py
+```
+
+Optional arguments:
+- `--phase4-dir phase4_outputs`
+- `--output-dir phase5_outputs`
+- `--ks 1,3,5,10`
+
+Example with explicit values:
+
+```bash
+python phase5.py --phase4-dir phase4_outputs --output-dir phase5_outputs --ks 1,3,5,10
+```
+
+### Expected Console Output Shape
+
+```text
+Phase 5 complete
+Bundles evaluated: <count>
+Users evaluated: <count>
+Average prediction coverage: <value>
+HitRate@1: <value>
+NDCG@1: <value>
+HitRate@3: <value>
+NDCG@3: <value>
+HitRate@5: <value>
+NDCG@5: <value>
+HitRate@10: <value>
+NDCG@10: <value>
+```
+
+## Phase 5 Output Files
+
+Generated under `phase5_outputs/`:
+
+1. `bundle_metrics.csv`
+        - One row per bundle
+        - Contains positive item rank and prediction coverage for the bundle
+2. `metrics_summary.json`
+        - Aggregated metrics across all bundles
+        - Includes HitRate@K, NDCG@K, bundle count, user count, and average coverage
+
+### Bundle Metrics CSV Schema
+
+```text
+bundle_id,user_id,positive_item_id,positive_rank,has_target_positive,prediction_coverage
+```
+
+### Sample Summary JSON
+
+```json
+{
+    "phase": 5,
+    "metrics": {
+        "bundle_count": 6153,
+        "user_count": 907,
+        "avg_prediction_coverage": 1.0,
+        "hit_rate@1": 0.18,
+        "ndcg@1": 0.18,
+        "hit_rate@3": 0.34,
+        "ndcg@3": 0.27,
+        "hit_rate@5": 0.44,
+        "ndcg@5": 0.31,
+        "hit_rate@10": 0.56,
+        "ndcg@10": 0.35
+    },
+    "ks": [1, 3, 5, 10]
+}
+```
+
 ## Pipeline Bootstrap
 
 Use `pipeline.ps1` when you want to run the full workflow sequentially from one place.
 
 ### What It Does
-- Runs Phase 1 through Phase 4 in order
+- Runs Phase 1 through Phase 5 in order
 - Sets the API keys in the environment for the current run
-- Supports `openai` and `gemini` providers for Phase 4
+- Supports `openai`, `gemini`, and `huggingface` providers for Phase 4
 - Supports `-DryRun` so you can validate the full pipeline without calling an external API
 
 ### Command
@@ -366,15 +458,18 @@ powershell -ExecutionPolicy Bypass -File pipeline.ps1 -DryRun -Limit 1
 ```
 
 ### Common Parameters
-- `-Provider openai` or `-Provider gemini`
+- `-Provider openai`, `-Provider gemini`, or `-Provider huggingface`
 - `-Model gpt-4o-mini` or a Gemini model name such as `gemini-1.5-flash`
 - `-OpenAiApiKey <key>` for OpenAI runs
 - `-GeminiApiKey <key>` for Gemini runs
+- `-HuggingFaceApiKey <token>` for Hugging Face runs
+- `-HuggingFaceBaseUrl <url>` for custom Hugging Face inference endpoints
 - `-Phase1DataDir ml-100k`
 - `-Phase1OutputDir phase1_outputs`
 - `-Phase2OutputDir phase2_outputs`
 - `-Phase3OutputDir phase3_outputs`
 - `-Phase4OutputDir phase4_outputs`
+- `-Phase5OutputDir phase5_outputs`
 - `-BundleSize 100`
 - `-MaxBundlesPerUser 10`
 - `-Temperature 0.0`
@@ -388,3 +483,4 @@ The script prints the status of each phase and writes outputs to the existing ph
 - `phase2_outputs/`
 - `phase3_outputs/`
 - `phase4_outputs/`
+- `phase5_outputs/`

@@ -46,7 +46,7 @@ class PredictionRow:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Phase 4: Run LLM inference on Phase 3 prompt payloads using OpenAI-compatible or Gemini APIs."
+        description="Phase 4: Run LLM inference on Phase 3 prompt payloads using OpenAI-compatible, Gemini, or Hugging Face APIs."
     )
     parser.add_argument(
         "--phase3-dir",
@@ -70,7 +70,7 @@ def parse_args() -> argparse.Namespace:
         "--provider",
         type=str,
         default="openai",
-        choices=["openai", "gemini"],
+        choices=["openai", "gemini", "huggingface"],
         help="API provider to call.",
     )
     parser.add_argument(
@@ -134,6 +134,12 @@ def parse_args() -> argparse.Namespace:
         help="Optional limit on number of bundles to process. 0 means all bundles.",
     )
     parser.add_argument(
+        "--candidate-chunk-size",
+        type=int,
+        default=20,
+        help="Number of candidates to include in each inference request for a bundle.",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Write request metadata and skip actual API calls.",
@@ -177,6 +183,7 @@ def resolve_api_key(provider: str, explicit_key: str | None, explicit_env: str |
     default_env = {
         "openai": "OPENAI_API_KEY",
         "gemini": "GEMINI_API_KEY",
+        "huggingface": "HF_TOKEN",
     }[provider]
     env_name = explicit_env or default_env
     api_key = os.getenv(env_name)
@@ -188,7 +195,73 @@ def resolve_base_url(provider: str, explicit_base_url: str | None) -> str:
         return explicit_base_url
     if provider == "openai":
         return "https://api.openai.com/v1/chat/completions"
-    return "https://generativelanguage.googleapis.com/v1beta"
+    if provider == "gemini":
+        return "https://generativelanguage.googleapis.com/v1beta"
+    return "https://router.huggingface.co/v1/chat/completions"
+
+
+def build_huggingface_payload(messages: list[dict[str, str]], settings: ProviderSettings) -> dict[str, Any]:
+    return {
+        "model": settings.model,
+        "messages": messages,
+        "max_tokens": settings.max_output_tokens,
+        "temperature": settings.temperature,
+        "response_format": {"type": "json_object"},
+    }
+
+
+def split_user_prompt_sections(user_message: str) -> tuple[str, str]:
+    marker = "Candidate movies:\n"
+    task_marker = "\n\nTask:\n"
+    start = user_message.find(marker)
+    end = user_message.find(task_marker)
+    if start == -1 or end == -1 or end <= start:
+        raise ValueError("Unexpected prompt format: could not locate candidate and task sections.")
+    prefix = user_message[: start + len(marker)]
+    suffix = user_message[end:]
+    return prefix, suffix
+
+
+def render_candidate_block(items: list[dict[str, Any]]) -> str:
+    lines: list[str] = []
+    for index, item in enumerate(items, start=1):
+        lines.append(
+            f"{index}. item_id={item['item_id']} | title={item['movie_title']} | source={item['candidate_type']}"
+        )
+    return "\n".join(lines)
+
+
+def build_chunk_messages(
+    messages: list[dict[str, str]],
+    chunk_items: list[dict[str, Any]],
+    chunk_index: int,
+    chunk_total: int,
+) -> list[dict[str, str]]:
+    system_message, user_message = extract_text_from_messages(messages)
+    prefix, suffix = split_user_prompt_sections(user_message)
+    chunk_count_line = f"\n\nThere are {len(chunk_items)} candidate movies in this chunk ({chunk_index}/{chunk_total})."
+    rebuilt_user_message = prefix + render_candidate_block(chunk_items) + chunk_count_line + suffix[suffix.find("\n\nTask:\n") :]
+    rebuilt_messages = []
+    if system_message:
+        rebuilt_messages.append({"role": "system", "content": system_message})
+    rebuilt_messages.append({"role": "user", "content": rebuilt_user_message})
+    return rebuilt_messages
+
+
+def chunk_list(items: list[dict[str, Any]], chunk_size: int) -> list[list[dict[str, Any]]]:
+    if chunk_size < 1:
+        raise ValueError("--candidate-chunk-size must be >= 1.")
+    return [items[index : index + chunk_size] for index in range(0, len(items), chunk_size)]
+
+
+def extract_retry_delay_seconds(error_message: str) -> float | None:
+    match = re.search(r'"retryDelay"\s*:\s*"([0-9]+(?:\.[0-9]+)?)s"', error_message)
+    if not match:
+        return None
+    try:
+        return float(match.group(1))
+    except ValueError:
+        return None
 
 
 def build_provider_settings(args: argparse.Namespace) -> ProviderSettings:
@@ -263,12 +336,25 @@ def provider_endpoint_and_headers(settings: ProviderSettings) -> tuple[str, dict
             },
         )
 
-    if not settings.api_key:
-        raise EnvironmentError("Missing Gemini API key. Set GEMINI_API_KEY or pass --api-key.")
+    if settings.provider == "gemini":
+        if not settings.api_key:
+            raise EnvironmentError("Missing Gemini API key. Set GEMINI_API_KEY or pass --api-key.")
 
-    base_url = settings.base_url or "https://generativelanguage.googleapis.com/v1beta"
-    endpoint = f"{base_url}/models/{parse.quote(settings.model, safe='')}:generateContent?key={parse.quote(settings.api_key)}"
-    return endpoint, {"Content-Type": "application/json"}
+        base_url = settings.base_url or "https://generativelanguage.googleapis.com/v1beta"
+        endpoint = f"{base_url}/models/{parse.quote(settings.model, safe='')}:generateContent?key={parse.quote(settings.api_key)}"
+        return endpoint, {"Content-Type": "application/json"}
+
+    if not settings.api_key:
+        raise EnvironmentError("Missing Hugging Face API token. Set HF_TOKEN or pass --api-key.")
+
+    endpoint = settings.base_url or "https://router.huggingface.co/v1/chat/completions"
+    return (
+        endpoint,
+        {
+            "Authorization": f"Bearer {settings.api_key}",
+            "Content-Type": "application/json",
+        },
+    )
 
 
 def send_json_request(url: str, headers: dict[str, str], payload: dict[str, Any], timeout_seconds: int) -> dict[str, Any]:
@@ -277,6 +363,21 @@ def send_json_request(url: str, headers: dict[str, str], payload: dict[str, Any]
     with request.urlopen(req, timeout=timeout_seconds) as response:
         body = response.read().decode("utf-8")
         return json.loads(body)
+
+
+def format_http_error(exc: error.HTTPError) -> str:
+    detail = ""
+    try:
+        raw = exc.read()
+        if raw:
+            detail = raw.decode("utf-8", errors="replace").strip()
+    except Exception:
+        detail = ""
+
+    base = f"HTTP Error {exc.code}: {exc.reason}"
+    if detail:
+        return f"{base} | {detail}"
+    return base
 
 
 def extract_openai_text(response_json: dict[str, Any]) -> str:
@@ -303,6 +404,31 @@ def extract_gemini_text(response_json: dict[str, Any]) -> str:
     return text
 
 
+def extract_huggingface_text(response_json: Any) -> str:
+    if isinstance(response_json, dict):
+        if "error" in response_json:
+            raise ValueError(f"Hugging Face API error: {response_json['error']}")
+
+        choices = response_json.get("choices")
+        if isinstance(choices, list) and choices:
+            message = choices[0].get("message", {})
+            content = message.get("content")
+            if isinstance(content, str):
+                return content
+
+        if isinstance(response_json.get("generated_text"), str):
+            return str(response_json["generated_text"])
+
+    if isinstance(response_json, list) and response_json:
+        first = response_json[0]
+        if isinstance(first, dict):
+            for key in ("generated_text", "summary_text", "text"):
+                if isinstance(first.get(key), str):
+                    return str(first[key])
+
+    raise ValueError("Hugging Face response did not include generated text.")
+
+
 def normalize_json_text(text: str) -> str:
     stripped = text.strip()
     if stripped.startswith("```"):
@@ -315,20 +441,47 @@ def normalize_json_text(text: str) -> str:
 
 
 def parse_ranked_candidates(text: str) -> list[dict[str, Any]]:
-    normalized = normalize_json_text(text)
-    payload = json.loads(normalized)
-    ranked = payload.get("ranked_candidates")
-    if not isinstance(ranked, list):
-        raise ValueError("Response JSON did not contain ranked_candidates list.")
-    parsed_rows: list[dict[str, Any]] = []
-    for rank_index, item in enumerate(ranked, start=1):
-        if not isinstance(item, dict):
-            continue
+    try:
+        normalized = normalize_json_text(text)
+        payload = json.loads(normalized)
+        ranked = payload.get("ranked_candidates")
+        if not isinstance(ranked, list):
+            raise ValueError("Response JSON did not contain ranked_candidates list.")
+        parsed_rows: list[dict[str, Any]] = []
+        for rank_index, item in enumerate(ranked, start=1):
+            if not isinstance(item, dict):
+                continue
+            parsed_rows.append(
+                {
+                    "item_id": int(item["item_id"]),
+                    "predicted_label": int(item["predicted_label"]),
+                    "confidence": float(item["confidence"]),
+                    "predicted_rank": rank_index,
+                }
+            )
+        return parsed_rows
+    except (ValueError, json.JSONDecodeError, KeyError, TypeError):
+        pass
+
+    # Fallback: extract candidates from semi-structured text when models return
+    # explanatory prose or malformed JSON.
+    pattern = re.compile(
+        r"[\"']item_id[\"']\s*:\s*(\d+)"
+        r".*?[\"']predicted_label[\"']\s*:\s*([01])"
+        r".*?[\"']confidence[\"']\s*:\s*([0-9]*\.?[0-9]+)",
+        re.DOTALL,
+    )
+    matches = pattern.findall(text)
+    if not matches:
+        raise ValueError("Could not parse ranked_candidates from model output.")
+
+    parsed_rows = []
+    for rank_index, (item_id, predicted_label, confidence) in enumerate(matches, start=1):
         parsed_rows.append(
             {
-                "item_id": int(item["item_id"]),
-                "predicted_label": int(item["predicted_label"]),
-                "confidence": float(item["confidence"]),
+                "item_id": int(item_id),
+                "predicted_label": int(predicted_label),
+                "confidence": float(confidence),
                 "predicted_rank": rank_index,
             }
         )
@@ -349,11 +502,110 @@ def call_provider(
         raw_text = extract_openai_text(response_json)
         return raw_text, parse_ranked_candidates(raw_text), None
 
+    if settings.provider == "gemini":
+        endpoint, headers = provider_endpoint_and_headers(settings)
+        payload = build_gemini_payload(messages, settings)
+        response_json = send_json_request(endpoint, headers, payload, settings.timeout_seconds)
+        raw_text = extract_gemini_text(response_json)
+        return raw_text, parse_ranked_candidates(raw_text), None
+
     endpoint, headers = provider_endpoint_and_headers(settings)
-    payload = build_gemini_payload(messages, settings)
+    payload = build_huggingface_payload(messages, settings)
     response_json = send_json_request(endpoint, headers, payload, settings.timeout_seconds)
-    raw_text = extract_gemini_text(response_json)
+    raw_text = extract_huggingface_text(response_json)
     return raw_text, parse_ranked_candidates(raw_text), None
+
+
+def infer_bundle_candidates(
+    request_record: dict[str, Any],
+    bundle: dict[str, Any],
+    settings: ProviderSettings,
+    chunk_size: int,
+    dry_run: bool,
+) -> tuple[str | None, list[dict[str, Any]] | None, str | None]:
+    if dry_run:
+        return None, None, None
+
+    items = list(bundle["items"])
+    chunks = chunk_list(items, chunk_size)
+    all_ranked: list[dict[str, Any]] = []
+    raw_outputs: list[str] = []
+    error_messages: list[str] = []
+
+    for chunk_index, chunk_items in enumerate(chunks, start=1):
+        chunk_request = dict(request_record)
+        chunk_request["messages"] = build_chunk_messages(
+            request_record["messages"],
+            chunk_items,
+            chunk_index,
+            len(chunks),
+        )
+        chunk_request["bundle_size"] = len(chunk_items)
+        chunk_request["candidate_chunk_index"] = chunk_index
+        chunk_request["candidate_chunk_total"] = len(chunks)
+
+        chunk_error: str | None = None
+        for attempt in range(settings.retry_count + 1):
+            try:
+                raw_text, ranked_candidates, error_message = call_provider(
+                    request_record=chunk_request,
+                    settings=settings,
+                    dry_run=False,
+                )
+                if raw_text:
+                    raw_outputs.append(raw_text)
+                if ranked_candidates:
+                    all_ranked.extend(ranked_candidates)
+                if error_message:
+                    chunk_error = error_message
+                break
+            except error.HTTPError as exc:
+                error_message = format_http_error(exc)
+                retry_delay = extract_retry_delay_seconds(error_message)
+                if exc.code in (429, 503) and attempt < settings.retry_count:
+                    time.sleep((retry_delay or settings.retry_backoff_seconds) + settings.retry_backoff_seconds)
+                    continue
+                chunk_error = error_message
+                break
+            except (error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
+                chunk_error = str(exc)
+                break
+
+        if chunk_error:
+            error_messages.append(chunk_error)
+
+    scored_ids = {int(item["item_id"]) for item in all_ranked}
+    missing_items = [item for item in items if int(item["item_id"]) not in scored_ids]
+
+    for missing_item in missing_items:
+        singleton_request = dict(request_record)
+        singleton_request["messages"] = build_chunk_messages(
+            request_record["messages"],
+            [missing_item],
+            1,
+            1,
+        )
+        singleton_request["bundle_size"] = 1
+        try:
+            raw_text, ranked_candidates, error_message = call_provider(
+                request_record=singleton_request,
+                settings=settings,
+                dry_run=False,
+            )
+            if raw_text:
+                raw_outputs.append(raw_text)
+            if ranked_candidates:
+                all_ranked.extend(ranked_candidates)
+            if error_message:
+                error_messages.append(error_message)
+        except error.HTTPError as exc:
+            error_messages.append(format_http_error(exc))
+        except (error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
+            error_messages.append(str(exc))
+
+    combined_raw_output = "\n\n".join(raw_outputs) if raw_outputs else None
+    combined_error = "; ".join(dict.fromkeys(error_messages)) if error_messages else None
+    return combined_raw_output, all_ranked, combined_error
 
 
 def write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -406,7 +658,6 @@ def combine_predictions(
     ranked_candidates: list[dict[str, Any]] | None,
     error_message: str | None,
 ) -> tuple[dict[str, Any], list[PredictionRow]]:
-    candidate_lookup = {int(item["item_id"]): item for item in bundle["items"]}
     if ranked_candidates is None:
         ranked_candidates = []
 
@@ -474,14 +725,13 @@ def main() -> None:
         ranked_candidates: list[dict[str, Any]] | None = None
         error_message: str | None = None
 
-        try:
-            raw_text, ranked_candidates, error_message = call_provider(
-                request_record=request_record,
-                settings=settings,
-                dry_run=args.dry_run,
-            )
-        except (error.HTTPError, error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
-            error_message = str(exc)
+        raw_text, ranked_candidates, error_message = infer_bundle_candidates(
+            request_record=request_record,
+            bundle=bundle,
+            settings=settings,
+            chunk_size=args.candidate_chunk_size,
+            dry_run=args.dry_run,
+        )
 
         bundle_result, rows = combine_predictions(
             request_record=request_record,

@@ -1,6 +1,6 @@
 {
   "provider": "openai_compatible",
-  "model": "gpt-4o-mini",
+  "model": "mistralai/Mistral-7B-Instruct-v0.3",
   "temperature": 0.0,
   "max_tokens": 1200,
   "max_history_titles": 30,

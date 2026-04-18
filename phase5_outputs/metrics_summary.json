@@ -1,0 +1,22 @@
+{
+  "phase": 5,
+  "metrics": {
+    "bundle_count": 1,
+    "user_count": 1,
+    "avg_prediction_coverage": 0.0,
+    "hit_rate@1": 0.0,
+    "ndcg@1": 0.0,
+    "hit_rate@3": 0.0,
+    "ndcg@3": 0.0,
+    "hit_rate@5": 0.0,
+    "ndcg@5": 0.0,
+    "hit_rate@10": 0.0,
+    "ndcg@10": 0.0
+  },
+  "ks": [
+    1,
+    3,
+    5,
+    10
+  ]
+}
