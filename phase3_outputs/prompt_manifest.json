@@ -1,0 +1,11 @@
+{
+  "provider": "openai_compatible",
+  "model": "gpt-4o-mini",
+  "temperature": 0.0,
+  "max_tokens": 1200,
+  "max_history_titles": 30,
+  "output_format": "json",
+  "total_bundles": 1,
+  "total_candidates": 100,
+  "unique_users": 1
+}
